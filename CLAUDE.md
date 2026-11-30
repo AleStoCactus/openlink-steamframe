@@ -114,6 +114,12 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
 - UDP sockets are bound with `protocol::net::bind_udp`: on Windows it disables
   `SIO_UDP_CONNRESET`, without which a send to a not-yet-running peer fails the next receive.
   Quest uses AAudio (`quest/src/audio.rs`) and requests `RECORD_AUDIO` via JNI.
+- **USB cable** ("USB cable" setting): the headset tries Horizon OS's USB network link (NCM, no
+  developer mode; `quest/src/usb_net.rs`, IPv6 link-local, discovery to `ff02::1`), then ADB
+  (`adb reverse` TCP 9757 tunnelling the datagrams, `protocol/src/usb.rs`, `client::UsbTunnel`).
+  `server/src/usb.rs` relays both into the session from loopback, so the session sees a loopback
+  headset and ignores LAN ones in this mode. `mock-headset --usb-network IFINDEX` / `--usb`
+  test them without a headset.
 - **Headset client** (`openlink-client`) is platform-independent: the `TrackingSource` trait is the
   seam between the OpenXR implementation (`openlink-quest/src/tracking.rs`) and `mock-headset`,
   which exercises the whole PC side without a headset.

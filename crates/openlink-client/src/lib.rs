@@ -290,11 +290,28 @@ fn set_recv_buffer(sock: &UdpSocket, bytes: i32) {
 /// Finds a server on the LAN: broadcasts `Hello` until one answers with `Welcome`, for up to
 /// `timeout`. The server then simply sees the real client's `Hello` as a reconnect.
 pub fn discover(info: &HeadsetInfo, timeout: Duration) -> std::io::Result<Option<SocketAddr>> {
-    let sock = openlink_protocol::net::bind_udp("0.0.0.0:0")?;
-    sock.set_broadcast(true)?;
+    discover_at(info, SocketAddr::from(([255, 255, 255, 255], proto::SERVER_PORT)), timeout)
+}
+
+/// Finds a server on a USB network link (NCM), which is IPv6 link-local only: `Hello` goes to
+/// the all-nodes multicast address on the interface `scope_id`. The server's USB service relays
+/// it (`server/src/usb.rs`) and answers from the PC's own link-local address.
+pub fn discover_usb(info: &HeadsetInfo, scope_id: u32, timeout: Duration) -> std::io::Result<Option<SocketAddr>> {
+    let all_nodes = std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
+    discover_at(info, std::net::SocketAddrV6::new(all_nodes, proto::SERVER_PORT, 0, scope_id).into(), timeout)
+}
+
+/// Sends `Hello` to `target` (a broadcast or multicast address) until a server answers.
+fn discover_at(info: &HeadsetInfo, target: SocketAddr, timeout: Duration) -> std::io::Result<Option<SocketAddr>> {
+    let sock = if target.is_ipv4() {
+        let sock = openlink_protocol::net::bind_udp("0.0.0.0:0")?;
+        sock.set_broadcast(true)?;
+        sock
+    } else {
+        openlink_protocol::net::bind_udp("[::]:0")?
+    };
     sock.set_read_timeout(Some(Duration::from_millis(250)))?;
     let hello = proto::encode(&HeadsetMessage::Hello(info.clone()));
-    let target = SocketAddr::from(([255, 255, 255, 255], proto::SERVER_PORT));
     let start = Instant::now();
     let mut buf = [0u8; 2048];
     while start.elapsed() < timeout {
@@ -314,6 +331,61 @@ pub fn discover(info: &HeadsetInfo, timeout: Duration) -> std::io::Result<Option
         }
     }
     Ok(None)
+}
+
+/// The headset end of a USB cable connection ([`openlink_protocol::usb`]): a loopback UDP
+/// address to give [`Client::connect`] as the server, relayed over the `adb reverse` port.
+pub struct UsbTunnel {
+    addr: SocketAddr,
+}
+
+impl UsbTunnel {
+    /// Opens the tunnel if the PC end answers on `tunnel` (loopback [`openlink_protocol::usb::TUNNEL_PORT`] on a
+    /// headset) within `timeout`; `Ok(None)` if it does not (no cable, adb not forwarding, or
+    /// the server is in Wi-Fi mode). The relay then lives as long as the process and reconnects
+    /// on its own when the cable or the server comes back, so the client never notices: the
+    /// server simply sees a new address and has it say Hello again.
+    pub fn open(tunnel: SocketAddr, timeout: Duration) -> std::io::Result<Option<Self>> {
+        use openlink_protocol::usb;
+        let Ok(tcp) = usb::connect(tunnel, timeout) else {
+            return Ok(None);
+        };
+        let udp = openlink_protocol::net::bind_udp((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        openlink_protocol::net::set_recv_buffer(&udp, 1 << 20);
+        let addr = udp.local_addr()?;
+        std::thread::Builder::new().name("openlink-usb".into()).spawn(move || {
+            // The client speaks first (Hello); its address is where the PC's datagrams go.
+            // Peeked, so the relay forwards it. (A full-size buffer: Windows fails a peek
+            // into a smaller one.)
+            let mut peek = vec![0u8; 65536];
+            loop {
+                if let Ok((_, from)) = udp.peek_from(&mut peek) {
+                    if udp.connect(from).is_ok() {
+                        break;
+                    }
+                }
+            }
+            let never = AtomicBool::new(false);
+            let mut tcp = Some(tcp);
+            loop {
+                if let Some(tcp) = tcp.take() {
+                    log::info!("USB: tunnel up");
+                    match usb::pump(tcp, &udp, &never) {
+                        Ok(()) => log::info!("USB: tunnel closed; reconnecting"),
+                        Err(e) => log::info!("USB: tunnel failed ({e}); reconnecting"),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                tcp = usb::connect(tunnel, Duration::from_secs(1)).ok();
+            }
+        })?;
+        Ok(Some(Self { addr }))
+    }
+
+    /// Where the client sends to reach the server.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
 }
 
 /// Tells the server when video frames actually reach the display, so it can measure the

@@ -270,10 +270,51 @@ and reopens them if Android closes them (headphones plugged in).
 
 ## Wired connection
 
-Over USB the headset is simply another IP route. Its USB NCM network interface (or
-`adb forward`/`reverse` as a fallback, TCP only) appears as a network interface on the PC, so the
-session code is identical. Only discovery differs. ADB forwarding cannot carry UDP, so NCM is the
-preferred wired path.
+Two paths over the cable, tried in this order by the headset app before LAN discovery. Both end
+in a relay on the PC (`server/src/usb.rs`, only in "USB cable" mode) that forwards the headset's
+datagrams into the session from a loopback UDP socket of its own, so the session sees a headset
+at a loopback address and runs unchanged; in this mode it drops datagrams from anywhere else, so
+the stream cannot fall back to Wi-Fi.
+
+**USB network link (NCM), no developer mode.** Horizon OS lets an app request the cable as a
+network (`ConnectivityManager.requestNetwork` for `TRANSPORT_USB` without the INTERNET and
+TRUSTED capabilities, `quest/src/usb_net.rs`); the system asks the user once. The link is IPv6
+link-local only. A native app cannot subclass `NetworkCallback`, so the request uses the plain
+class and the network is found by polling `getAllNetworks()` for the USB transport; the process
+is then bound to it (`android_setprocnetwork`) and unbound again if no server answers.
+
+```
+client ──IPv6 link-local UDP 9757 (NCM)── PC relay ──UDP loopback── session
+```
+
+- Discovery is `Hello` to the all-nodes group `ff02::1` on the link's interface
+  (`client::discover_usb`); the relay answers from the PC's own link-local address, so the
+  client then talks to it directly.
+- The relay listens on IPv6 UDP 9757 (IPv6 only, so it can share the number with the session's
+  IPv4 socket) and accepts link-local senders only, one loopback socket per sender. Windows
+  delivers multicast only to sockets that joined the group on that interface, so the relay
+  joins `ff02::1` on every connected IPv6 interface every 2 s, which picks up the headset's
+  adapter when it appears. It does not tell a USB adapter from another link-local network, so
+  "wired only" rests on the headset app using IPv6 only on the cable.
+
+**ADB, developer mode.** ADB forwards TCP only (`adb reverse`), so the datagrams are tunnelled
+through TCP (`protocol::usb`):
+
+```
+client ──UDP loopback── headset relay ══TCP (adb reverse, port 9757)══ PC relay ──UDP loopback── session
+```
+
+- The PC renews `adb reverse tcp:9757 tcp:9757` on every connected device every 3 s while no
+  tunnel is up. adbd accepts a connection on the headset even when nothing listens on the PC
+  (and closes it straight after), so the tunnel only counts once the PC's 8-byte greeting
+  arrives. The headset relay reconnects on its own; the server has the client say Hello again
+  from the new address.
+- Framing is `[length: u16 LE][datagram]`. The UDP-to-TCP direction gathers whatever datagrams
+  are already queued (the rest of a video frame's burst) into one write. TCP's head-of-line
+  blocking costs nothing on a lossless cable; throughput is ADB's.
+
+`mock-headset --usb-network IFINDEX` stands in for the NCM path on any interface with an IPv6
+link-local address (multicast loops back), and `mock-headset --usb` for the ADB path minus adb.
 
 ## Open questions
 
@@ -356,5 +397,5 @@ preferred wired path.
 4. **Windows (done, Vulkan Video).** The same pipeline over D3D11 shared textures, WASAPI
    audio. Next: testing on a real Quest and on NVIDIA/Intel, NVENC/AMF as alternatives, a
    virtual audio driver.
-5. **Quality.** FEC and adaptive bitrate, foveated encoding (done), USB NCM discovery,
+5. **Quality.** FEC and adaptive bitrate, foveated encoding (done), USB as a network link or through adb (done),
    Quest Pro face/eye tracking, hand tracking with skeletal input.

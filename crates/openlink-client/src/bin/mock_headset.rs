@@ -23,6 +23,11 @@
 //!   statistics are logged every few seconds. `--audio-out PATH` also writes it to PATH as raw
 //!   s16le stereo 48 kHz (`ffplay -f s16le -ar 48000 -ch_layout stereo PATH`).
 //! * `--mic-tone`: send a 440 Hz tone as the microphone (silence otherwise).
+//! * `--usb`: connect through the server's USB tunnel (TCP on SERVER_ADDR's host, the port the
+//!   Quest reaches through `adb reverse`) instead of UDP; the server must be in USB cable mode.
+//! * `--usb-network IFINDEX`: find the server as on a USB network link (NCM): `Hello` to IPv6
+//!   all-nodes multicast on interface IFINDEX, answered from the PC's link-local address. Any
+//!   interface with an IPv6 link-local address stands in for the cable (multicast loops back).
 
 use glam::{DQuat, DVec3};
 use openlink_client::{Client, TrackingSource};
@@ -187,6 +192,8 @@ fn main() {
     let mut still_controllers = false;
     let mut audio_out: Option<String> = None;
     let mut mic_tone = false;
+    let mut usb = false;
+    let mut usb_network: Option<u32> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--rate" => rate = args.next().and_then(|v| v.parse().ok()).expect("--rate HZ"),
@@ -204,6 +211,8 @@ fn main() {
             "--still-controllers" => still_controllers = true,
             "--audio-out" => audio_out = Some(args.next().expect("--audio-out PATH")),
             "--mic-tone" => mic_tone = true,
+            "--usb" => usb = true,
+            "--usb-network" => usb_network = Some(args.next().and_then(|v| v.parse().ok()).expect("--usb-network IFINDEX")),
             "--yaw-hz" => yaw_hz = args.next().and_then(|v| v.parse().ok()).expect("--yaw-hz HZ"),
             "-h" | "--help" => {
                 println!(
@@ -219,7 +228,6 @@ fn main() {
         .ok()
         .and_then(|mut a| a.next())
         .unwrap_or_else(|| panic!("cannot resolve {server}"));
-
     let mut mock = Mock {
         start_ns: openlink_protocol::time::monotonic_ns(),
         delay_ns: (delay_ms * 1e6) as i64,
@@ -228,6 +236,21 @@ fn main() {
         yaw_steps,
         still_controllers,
     };
+    // Through the USB tunnel's PC end directly, as the Quest app reaches it through adb.
+    let addr = if usb {
+        let tunnel = SocketAddr::new(addr.ip(), openlink_protocol::usb::TUNNEL_PORT);
+        openlink_client::UsbTunnel::open(tunnel, std::time::Duration::from_secs(2))
+            .expect("open socket")
+            .unwrap_or_else(|| panic!("no USB tunnel at TCP {tunnel} (is the server in USB cable mode?)"))
+            .addr()
+    } else if let Some(scope_id) = usb_network {
+        openlink_client::discover_usb(&mock.info(), scope_id, std::time::Duration::from_secs(3))
+            .expect("open socket")
+            .unwrap_or_else(|| panic!("no server answered on interface {scope_id} (is it in USB cable mode?)"))
+    } else {
+        addr
+    };
+
     let mut client = Client::connect(addr).expect("open socket");
     log::info!(
         "mock headset -> {addr} at {rate} Hz (delay {delay_ms} ms, spin_tilted {spin_tilted})"

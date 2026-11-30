@@ -12,6 +12,7 @@
 //!   microphone back).
 //! * **driver -> server video**: [`video_ipc`], the compositor's textures (dmabufs on Linux,
 //!   D3D11 shared textures on Windows) and per-frame metadata.
+//! * **USB cable**: the headset link's datagrams tunnelled over `adb reverse` TCP ([`usb`]).
 //!
 //! Every datagram is `[MAGIC: 4][PROTOCOL_VERSION: u16 LE][postcard payload]`.
 
@@ -20,6 +21,7 @@ pub mod clock;
 pub mod foveation;
 pub mod net;
 pub mod time;
+pub mod usb;
 pub mod video;
 pub mod video_ipc;
 

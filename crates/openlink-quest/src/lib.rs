@@ -10,6 +10,7 @@ mod decoder;
 mod egl;
 mod render;
 mod tracking;
+mod usb_net;
 
 use android_activity::AndroidApp;
 

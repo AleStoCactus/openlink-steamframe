@@ -83,10 +83,19 @@ impl App {
 
                 ui.label("Headset");
                 match &st.headset {
+                    Some(h) if h.addr.ip().is_loopback() && st.usb.is_some() => {
+                        dot(ui, true, &format!("{} (USB cable)", h.info.model))
+                    }
                     Some(h) => dot(ui, true, &format!("{} ({})", h.info.model, h.addr.ip())),
                     None => dot(ui, false, "waiting for headset"),
                 }
                 ui.end_row();
+
+                if let Some(usb) = &st.usb {
+                    ui.label("USB");
+                    ui.label(usb);
+                    ui.end_row();
+                }
 
                 if let Some(h) = &st.headset {
                     ui.label("Clock sync");
@@ -331,6 +340,13 @@ impl App {
             ui.radio_value(&mut d.connection, ConnectionMode::WiFi, "Wi-Fi");
             ui.radio_value(&mut d.connection, ConnectionMode::Usb, "USB cable");
         });
+        if d.connection == ConnectionMode::Usb {
+            ui.label(
+                "Wired only: the headset streams over its USB cable, as a USB network link (the \
+                 headset asks once for permission) or, in developer mode, through adb. Headsets \
+                 on Wi-Fi are ignored. Applies on Save.",
+            );
+        }
 
         ui.add_space(12.0);
         let dirty = *self.settings.lock().unwrap() != self.draft;
