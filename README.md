@@ -69,8 +69,9 @@ What the rows mean:
 - **SteamVR throttling behavior:** the behavior chosen in SteamVR's per-app settings is applied
   to the stream.
 - **High performance:** measured on an RX 6800 under Windows: convert 1–1.6 ms and encode
-  10.3 ms per frame, overlapped (3.3 ms encode with foveated encoding). Missing: forward error
-  correction and adaptive bitrate, so a link that drops packets shows glitches.
+  10.3 ms per frame, overlapped (3.3 ms encode with foveated encoding). An RTX 4060 Laptop GPU
+  encodes a full-size frame (4128x2208, 120 Mbit/s) in 5.7 ms (`--encode-selftest`). Missing:
+  forward error correction and adaptive bitrate, so a link that drops packets shows glitches.
 - **Guided GUI setup:** install the driver from the desktop app instead of
   `scripts/install-driver.sh` (`.ps1` on Windows), and walk through pairing the headset.
 - **Better GUI:** the `openlink` window shows driver, headset, clock-sync and tracking status,
@@ -203,7 +204,7 @@ The app finds the server by LAN broadcast. To point it at a specific PC instead:
 ## Windows
 
 Needs a GPU whose Windows driver has Vulkan Video H.265 encode (tested: AMD RX 6800, driver
-26.11.2), Rust with the MSVC toolchain, and the Vulkan SDK (for `glslc`;
+26.11.2; encoder only: NVIDIA RTX 4060 Laptop GPU, driver 596.49), Rust with the MSVC toolchain, and the Vulkan SDK (for `glslc`;
 `winget install KhronosGroup.VulkanSDK`). In PowerShell:
 
 ```powershell

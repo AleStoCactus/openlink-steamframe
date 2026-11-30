@@ -160,7 +160,7 @@ messages and a writer thread whose bounded queue gives `try_send` the same never
 behaviour.
 
 **AMD's Windows Vulkan Video driver** (RX 6800, driver 32.0.21045) differs from RADV in ways
-the encoder works around, all `cfg(windows)`:
+the encoder works around, all gated on AMD under Windows (`encode::Quirks`):
 
 - A session reset submitted on its own leaves every later encode completing without output
   (the feedback query never becomes available), so the reset goes into the first frame's coding
@@ -181,6 +181,25 @@ the encoder works around, all `cfg(windows)`:
   (`encode::PIPELINED`): the next frame is converted into a second source image while the
   current one encodes, and a finisher thread sends each frame the moment its encode completes,
   so the overlap costs no latency (90 fps, nothing skipped). Linux encodes in sequence.
+
+**NVIDIA's Vulkan Video driver** (Windows 596.49, RTX 4060 Laptop GPU) first encoded a
+full-size 4128x2208 frame in 44 ms (22 fps live), while FFmpeg's `hevc_vulkan` on the same GPU
+and source did the same frame in under 9 ms. The differences, also in `encode::Quirks`:
+
+- Its encoder searches every coding block size the SPS allows, and 8x8 blocks over a
+  9-megapixel frame were most of the time. The SPS's smallest coding block is 16x16 there (as
+  FFmpeg's): 26 instead of 5.7 ms with the tuning below, for 0.02 dB PSNR.
+- LOW_LATENCY tuning at quality level 0: 5.7 ms. ULTRA_LOW_LATENCY took 11 ms at level 0 and
+  16 ms at level 1 (the level AMD uses), with 0.2 dB lower PSNR. Levels 0-2 are the same
+  encoder under LOW_LATENCY, 3 and 4 take 12-14 ms for 0.04 dB. Every encode completes
+  before the next is submitted, so the tuning adds no lookahead or delay.
+- Its CBR holds the bitrate, so it runs as plain CBR without `SoftRateControl`, SAO off and the
+  reset submitted on its own, as on RADV. It requires the H.265 rate control layer struct
+  chained to every layer, even with no QP limits (optional in the spec): without it CBR fails
+  with `VK_ERROR_INITIALIZATION_FAILED` at `vkEndCommandBuffer`. It is chained everywhere.
+
+The GPU itself was not the limit: during the slow encodes it ran at its full video clock
+(P3, 1755 MHz), on the discrete GPU, with the encoder busy most of each frame.
 
 When measuring the encoder (`--encode-selftest`), nothing else may be streaming: encodes from
 two processes share the video engine and each then takes about a frame's time.
