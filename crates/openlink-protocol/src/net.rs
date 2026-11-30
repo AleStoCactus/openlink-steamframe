@@ -14,6 +14,59 @@ pub fn bind_udp(addr: impl ToSocketAddrs) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
+/// [`bind_udp`] for an IPv6-only socket on `port` of every interface, so it can share the port
+/// number with an IPv4 socket bound to `0.0.0.0` (Linux makes `[::]` dual-stack by default,
+/// which would collide with it).
+pub fn bind_udp_v6_only(port: u16) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_only_v6(true)?;
+    sock.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+    let sock: UdpSocket = sock.into();
+    #[cfg(windows)]
+    ignore_connection_reset(&sock)?;
+    Ok(sock)
+}
+
+/// Enlarges a socket's receive buffer, for sockets that take a video frame's burst of a few
+/// hundred datagrams at once (the default buffer drops some). Failure is only logged.
+pub fn set_recv_buffer(sock: &UdpSocket, bytes: i32) {
+    #[cfg(unix)]
+    let r = {
+        use std::os::fd::AsRawFd;
+        // SAFETY: valid socket and option value.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const bytes).cast(),
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            )
+        }
+    };
+    #[cfg(windows)]
+    let r = {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_RCVBUF};
+        // SAFETY: valid socket and option value.
+        unsafe {
+            setsockopt(
+                sock.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&raw const bytes).cast(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let r = 0;
+    if r != 0 {
+        log::warn!("cannot enlarge the UDP receive buffer: {}", io::Error::last_os_error());
+    }
+}
+
 #[cfg(windows)]
 fn ignore_connection_reset(sock: &UdpSocket) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;

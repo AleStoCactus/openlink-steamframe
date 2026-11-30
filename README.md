@@ -41,7 +41,7 @@ headset-side rows only differ where the PC side does.
 |---|---|---|
 | Audio and video streaming | 🟡 Video works; audio needs a virtual cable for the mic and mirrors the default output | ✅ Done |
 | Wi-Fi streaming | ✅ Done | ✅ Done |
-| Wired streaming (USB) | 📋 Planned | 📋 Planned |
+| Wired streaming (USB) | ✅ USB network link tested with a Quest 3 (no developer mode needed, 0 lost frames); ADB path tested with the mock headset | ❔ Untested (same code) |
 | Steam Frame app | ❔ Untested | 🟡 Playable; controllers show up as Quest Touch controllers |
 | Steam Frame adapter (direct 6 GHz link) | Linux only (NetworkManager) | 🟡 Works, rough edges |
 | SteamVR dashboard | ✅ Works correctly | 🟡 Functional, but jitters and glitches a lot |
@@ -51,7 +51,7 @@ headset-side rows only differ where the PC side does.
 | Better GUI | 🟡 Status and settings work; layout needs rework | 🟡 Status and settings work; layout needs rework |
 | Quest GUI | 📋 Planned | 📋 Planned |
 | AMD GPU support | ✅ Done (RX 6800) | ✅ Done (RADV, RX 6000+) |
-| NVIDIA GPU support | ❔ Untested | ❔ Untested |
+| NVIDIA GPU support | 🟡 RTX 4060 Laptop GPU streams to a Quest 3 at 90 fps, 0 lost (encode 4.0–4.9 ms, was 40 ms); SteamVR's compositor, unpaced there (~230 presents/s), is now held to vsync by the driver, so it encodes 90 fps too | ❔ Untested |
 | Battery status in SteamVR | 🟡 Headset works; Quest controllers' charge is not available to apps | 🟡 Headset works; Quest controllers' charge is not available to apps |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ❔ Untested | ✅ Done |
@@ -66,8 +66,10 @@ What the rows mean:
   connected. Windows cannot create audio devices without a kernel driver, so it streams whatever
   plays on the default output and plays the headset's microphone into a virtual audio cable
   (see [Windows](#windows)).
-- **Wired streaming:** the desktop app has a "USB cable" setting that does nothing yet. See
-  [Connection](#connection).
+- **Wired streaming:** the desktop app's "USB cable" setting streams over the headset's USB
+  cable, and only over it: as a USB network link (Horizon OS's USB networking, no developer
+  mode), or through `adb` on headsets in developer mode. Quest only: the Steam Frame app does
+  not try the cable yet. See [Connection](#connection).
 - **Steam Frame app:** a native arm64 Linux app (`openlink-frame`): OpenXR on the headset's
   SteamVR runtime, GL over EGL, hardware decode through V4L2 (Qualcomm Iris, 3–6 ms a picture).
   Beat Saber plays. Played with a Linux PC only. See [Play on a Steam Frame](#play-on-a-steam-frame).
@@ -76,8 +78,9 @@ What the rows mean:
 - **SteamVR throttling behavior:** the behavior chosen in SteamVR's per-app settings is applied
   to the stream.
 - **High performance:** measured on an RX 6800 under Windows: convert 1–1.6 ms and encode
-  10.3 ms per frame, overlapped (3.3 ms encode with foveated encoding). Missing: forward error
-  correction and adaptive bitrate, so a link that drops packets shows glitches.
+  10.3 ms per frame, overlapped (3.3 ms encode with foveated encoding). An RTX 4060 Laptop GPU
+  encodes a full-size frame (4128x2208, 120 Mbit/s) in 5.7 ms (`--encode-selftest`). Missing:
+  forward error correction and adaptive bitrate, so a link that drops packets shows glitches.
 - **Guided GUI setup:** install the driver from the desktop app instead of
   `scripts/install-driver.sh` (`.ps1` on Windows), and walk through pairing the headset.
 - **Better GUI:** the `openlink` window shows driver, headset, clock-sync, tracking and Steam
@@ -86,9 +89,12 @@ What the rows mean:
 - **Quest GUI:** the app connects on its own (LAN discovery) but shows nothing in the headset
   before the stream starts: no status, pairing or settings screen.
 - **GPU support:** any GPU whose driver has Vulkan Video H.265 encode should work. AMD is
-  verified on both systems (on Linux also an RX 9070 XT); NVIDIA and Intel are not tested yet.
-  On Linux with a second GPU (an integrated one, say) the driver uses the one SteamVR's
-  compositor renders on; `OPENLINK_RENDER_NODE=/dev/dri/renderDN` overrides it.
+  verified on both systems (on Linux also an RX 9070 XT). NVIDIA's Windows driver (596.49, RTX
+  4060 Laptop GPU) passes the encoder self-test at 5.7 ms per full-size frame and streams to a
+  Quest 3 at 90 fps, 0 lost; there SteamVR's compositor does not wait for vsync on its own, so
+  the driver holds it in `PostPresent`. NVIDIA on Linux is not tested yet, nor is Intel. On
+  Linux with a second GPU (an integrated one, say) the driver uses the one SteamVR's compositor
+  renders on; `OPENLINK_RENDER_NODE=/dev/dri/renderDN` overrides it.
 - **Headset model:** the headset and controllers are named as Meta's own driver (Link) names
   them, with the Quest status icons, so SteamVR and games see e.g. a Meta Quest 3 with Touch
   Plus controllers. The controllers are the ones actually in use (Touch, Touch Plus or Touch
@@ -155,11 +161,26 @@ link in the status, and takes the headset only on that network. The headset's ac
 on (it is while the Frame's PC link is active). Without NetworkManager, join the access point by
 hand and start the Frame app with `--server` and the PC's address on that network.
 
-**USB cable (planned).** The desktop app already has a "USB cable" setting, but nothing acts on
-it yet. The plan: over USB the headset appears as another network interface on the PC (USB NCM),
-so streaming works exactly as over Wi-Fi and only discovery changes. `adb forward`/`reverse`
-cannot carry UDP, so it is not the wired path. See
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#wired-connection).
+**USB cable (Quest).** Pick "USB cable" in the desktop app and save, plug the headset into the PC and
+start the app on it. It tries the cable before it looks on the LAN, in two ways:
+
+- **USB network link** (no developer mode): the app asks Horizon OS for the cable as a network
+  link; the headset asks you once to allow it. The PC sees a new network adapter (Windows 11
+  has the driver built in; Windows 10 needs the inbox UsbNcm driver bound by hand). Needs a
+  Horizon OS version with USB networking for apps (2.4/2.5 and later). If Windows asks whether
+  `openlink` may use the new (public) network, allow it.
+- **ADB** (developer mode, USB debugging allowed): the desktop app runs `adb reverse` on every
+  connected headset, if it finds `adb` (`ADB`, `PATH`, then the Android SDK's `platform-tools`).
+
+The status line shows which is in use, or what is missing. This mode is wired only: headsets on
+Wi-Fi are ignored.
+
+- A cable does not lose packets, so the lack of error correction does not show here.
+- Use a USB 3 cable and port. The USB network link reaches hundreds of Mbit/s on USB 3; through
+  ADB, its throughput rather than the cable's sets how high the bitrate can go, and USB 2 tops
+  out well below the default 200 Mbit/s either way.
+- Once the headset app has connected over Wi-Fi it stays there until it restarts; restart it
+  after switching to the cable.
 
 ## Layout
 
@@ -285,7 +306,7 @@ the headset.
 ## Windows
 
 Needs a GPU whose Windows driver has Vulkan Video H.265 encode (tested: AMD RX 6800, driver
-26.11.2), Rust with the MSVC toolchain, and the Vulkan SDK (for `glslc`;
+26.11.2; encoder only: NVIDIA RTX 4060 Laptop GPU, driver 596.49), Rust with the MSVC toolchain, and the Vulkan SDK (for `glslc`;
 `winget install KhronosGroup.VulkanSDK`). In PowerShell:
 
 ```powershell

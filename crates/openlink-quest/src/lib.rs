@@ -9,6 +9,7 @@ mod wifi;
 mod decoder;
 mod egl;
 mod render;
+mod usb_net;
 
 use android_activity::AndroidApp;
 

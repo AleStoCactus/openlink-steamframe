@@ -26,8 +26,8 @@ use openlink_protocol::time::monotonic_ns;
 use openlink_protocol::video_ipc::{self as vipc, DriverVideoMsg, RawAttachment};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,11 @@ struct Compositor {
     last_texture: SharedTextureHandle_t,
     new_content: u32,
     repeated_content: u32,
+    /// Vsync count at the last present, the last vsync interval that held more than one
+    /// present, and how many consecutive intervals did (see [`PACE_PRESENTS`]).
+    last_present_vsync: u64,
+    doubled_vsync: u64,
+    doubled_streak: u32,
 }
 
 impl Default for Compositor {
@@ -140,6 +145,9 @@ impl Default for Compositor {
             last_texture: 0,
             new_content: 0,
             repeated_content: 0,
+            last_present_vsync: 0,
+            doubled_vsync: 0,
+            doubled_streak: 0,
             sets: Vec::new(),
             pending: Vec::new(),
             presents: VecDeque::new(),
@@ -442,6 +450,7 @@ unsafe extern "C" fn present(_this: *mut c_void, sync_texture: SharedTextureHand
             }
             c.layer_counts.push_back(layers.len());
             c.presents.push_back(now);
+            pace_check(c);
             while c.presents.len() > 512 {
                 c.presents.pop_front();
             }
@@ -489,8 +498,10 @@ static FRAMES_TO_PREDICT: AtomicU32 = AtomicU32::new(0);
 /// `Prop_Hmd_SupportsAppThrottling_Bool`). Throttling and prediction themselves are SteamVR's:
 /// the driver acknowledges them in `GetFrameTiming`, and the compositor then paces the
 /// application every (1 + throttle)th vsync and predicts its poses that many frames further.
+/// It is also where the driver holds an unpaced compositor until vsync ([`PACE_PRESENTS`]).
 unsafe extern "C" fn post_present(_this: *mut c_void, throttling: *const Throttling_t) {
     crate::guard((), || {
+        wait_for_vsync();
         // SAFETY: SteamVR passes a valid pointer, or null.
         let Some(t) = (unsafe { throttling.as_ref() }) else { return };
         let throttle = t.nFramesToThrottle.min(0xF);
@@ -516,6 +527,61 @@ unsafe extern "C" fn get_frame_timing(_this: *mut c_void, timing: *mut DriverDir
         t.m_nReprojectionFlags =
             (predict << 4 & VRCompositor_PredictionMask) | (throttle << 8 & VRCompositor_ThrottleMask);
     })
+}
+
+/// Vsync events sent so far, for `PostPresent` to wait on the next one.
+static VSYNC_COUNT: Mutex<u64> = Mutex::new(0);
+static VSYNC_TICK: Condvar = Condvar::new();
+/// `VSYNC_COUNT` when the compositor last presented.
+static PRESENT_VSYNC: AtomicU64 = AtomicU64::new(0);
+/// Whether `PostPresent` holds the compositor until the vsync its frame is for.
+///
+/// In driver direct mode SteamVR's compositor has no display to wait on: the header says
+/// `PostPresent` is there "to allow driver to take more time until vsync". The vsync events
+/// (`DriverDirectModeSendsVsyncEvents`) only tell it when vsync was. Whether the compositor
+/// then waits for the next one is not ours to decide: on an RX 6800 (Windows and Linux) it
+/// presented once per vsync without the driver blocking, but on an RTX 4060 Laptop GPU
+/// (NVIDIA 596.49, Windows) it ran unpaced at 230 presents/s, as fast as it could render,
+/// and the encoder spent its time on frames the headset then dropped. So the driver blocks
+/// only once it sees the compositor running unpaced (several vsync intervals in a row with
+/// more than one present), and a compositor that paces itself never waits here.
+static PACE_PRESENTS: AtomicBool = AtomicBool::new(false);
+/// Consecutive vsync intervals with more than one present before `PostPresent` paces.
+const UNPACED_INTERVALS: u32 = 10;
+
+/// Called by `Present` (under the compositor lock): notes the vsync the frame is for and
+/// whether the compositor is running faster than vsync.
+fn pace_check(c: &mut Compositor) {
+    let vsync = *VSYNC_COUNT.lock().unwrap();
+    PRESENT_VSYNC.store(vsync, Ordering::Release);
+    if vsync == 0 {
+        return;
+    }
+    if vsync == c.last_present_vsync && vsync != c.doubled_vsync {
+        // A second present in this interval; a streak runs over consecutive intervals.
+        c.doubled_streak = if c.doubled_vsync + 1 == vsync { c.doubled_streak + 1 } else { 1 };
+        c.doubled_vsync = vsync;
+        if c.doubled_streak >= UNPACED_INTERVALS && !PACE_PRESENTS.swap(true, Ordering::AcqRel) {
+            log::info!(
+                "the compositor presents more than once per vsync ({} intervals in a row); PostPresent now holds it until vsync",
+                c.doubled_streak
+            );
+        }
+    }
+    c.last_present_vsync = vsync;
+}
+
+/// `PostPresent`, once pacing is on: blocks until the vsync after the one the compositor
+/// presented in, so its next frame starts on the vsync event like a real display's would.
+/// Gives up after two periods, so a stopped vsync thread cannot hang the compositor.
+fn wait_for_vsync() {
+    if !PACE_PRESENTS.load(Ordering::Acquire) {
+        return;
+    }
+    let presented = PRESENT_VSYNC.load(Ordering::Acquire);
+    let period = VSYNC_PERIOD_NS.load(Ordering::Acquire).clamp(1_000_000, 35_000_000) as u64;
+    let count = VSYNC_COUNT.lock().unwrap();
+    let _ = VSYNC_TICK.wait_timeout_while(count, Duration::from_nanos(2 * period), |n| *n <= presented);
 }
 
 /// When the last vsync event fired and the period, for stamping frames with the vsync they
@@ -571,6 +637,8 @@ impl VsyncThread {
                         LAST_VSYNC_NS.store(monotonic_ns(), Ordering::Release);
                         VSYNC_PERIOD_NS.store(period.as_nanos() as i64, Ordering::Release);
                         host().vsync_event(0.0);
+                        *VSYNC_COUNT.lock().unwrap() += 1;
+                        VSYNC_TICK.notify_all();
                     }
                 })
                 .expect("spawn vsync thread")

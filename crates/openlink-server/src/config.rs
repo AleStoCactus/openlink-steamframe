@@ -15,8 +15,8 @@ pub enum CodecPreference {
 pub enum ConnectionMode {
     /// Headset reaches the PC over the LAN.
     WiFi,
-    /// USB cable. The headset's USB NCM interface (or `adb forward` as a fallback) is just
-    /// another IP route, so the session code is the same; only discovery differs.
+    /// USB cable only: the headset link tunnelled over `adb reverse` (`usb.rs`); headsets on
+    /// the LAN are ignored. Applies at once.
     Usb,
     /// The Steam Frame's USB wireless adapter: a direct 6 GHz link to the headset's own access
     /// point. The server joins it and answers headsets only there.

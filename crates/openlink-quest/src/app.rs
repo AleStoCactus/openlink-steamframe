@@ -444,8 +444,9 @@ fn create_eye(session: &xr::Session<xr::OpenGlEs>, (width, height): (i32, i32)) 
 }
 
 
-/// Connects (discovering the server unless the property names one) and streams tracking on
-/// its own thread; decoded video flows into `output`, audio both ways through AAudio.
+/// Connects (over the USB cable if the server answers there, as a USB network link or through
+/// ADB, else discovering the server on the LAN, unless the property names one) and streams
+/// tracking on its own thread; decoded video flows into `output`, audio both ways through AAudio.
 /// `connected` is set once connected.
 fn start_client(
     app: AndroidApp,
@@ -457,12 +458,42 @@ fn start_client(
     std::thread::Builder::new()
         .name("tracking".into())
         .spawn(move || {
+            let mut usb_network = crate::usb_net::UsbNetwork::new(app.clone());
             let server = loop {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
                 if let Some(addr) = server_from_property() {
                     break addr;
+                }
+                // The USB cable as a network link (NCM, no developer mode needed), once the
+                // user has approved it. The process is bound to that network so the client's
+                // sockets use it; if no server answers there, it is unbound again for the rest.
+                if let Some(link) = usb_network.poll() {
+                    match crate::usb_net::bind_process(&link) {
+                        Ok(()) => match openlink_client::discover_usb(&tracking.info, link.scope_id, Duration::from_secs(1)) {
+                            Ok(Some(addr)) => {
+                                log::info!("server found over the USB network link ({})", link.interface);
+                                break addr;
+                            }
+                            Ok(None) => log::info!("USB network link {} is up, but no server answers on it (is the desktop app in USB cable mode?)", link.interface),
+                            Err(err) => log::warn!("USB network discovery: {err}"),
+                        },
+                        Err(err) => log::warn!("cannot use the USB network link: {err}"),
+                    }
+                    crate::usb_net::unbind_process();
+                }
+                // Then the USB cable through ADB (developer mode): the server in USB cable mode
+                // forwards this loopback port with `adb reverse`. Without that the connection
+                // is refused at once, or accepted by adbd and closed without the greeting.
+                let tunnel = SocketAddr::from(([127, 0, 0, 1], openlink_protocol::usb::TUNNEL_PORT));
+                match openlink_client::UsbTunnel::open(tunnel, Duration::from_millis(500)) {
+                    Ok(Some(t)) => {
+                        log::info!("server found over the USB cable");
+                        break t.addr();
+                    }
+                    Ok(None) => {}
+                    Err(err) => log::warn!("USB tunnel: {err}"),
                 }
                 match openlink_client::discover(&tracking.info, Duration::from_secs(2)) {
                     Ok(Some(addr)) => break addr,

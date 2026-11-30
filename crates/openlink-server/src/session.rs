@@ -42,6 +42,8 @@ pub struct Status {
     pub adapter: Option<crate::adapter::AdapterStatus>,
     pub last_error: Option<String>,
     pub audio: AudioStatus,
+    /// USB cable mode's state (adb, tunnel); `None` in Wi-Fi mode.
+    pub usb: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -444,6 +446,12 @@ fn headset_loop(shared: &Shared, sock: UdpSocket, driver_sock: UdpSocket) {
             }
         };
         let t_rx = monotonic_ns();
+        // USB cable mode is wired only: the cable's tunnel reaches this socket from loopback
+        // (`usb.rs`), so a headset anywhere else is on Wi-Fi and gets no answer, not even to
+        // its discovery broadcasts; one already connected times out.
+        if !from.ip().is_loopback() && shared.settings.lock().unwrap().connection == ConnectionMode::Usb {
+            continue;
+        }
         if let Some(p) = audio::parse(&buf[..n]) {
             if current == Some(from) && p.stream == audio::Stream::Microphone {
                 shared.audio_levels.microphone(p.pcm);

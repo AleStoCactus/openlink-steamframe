@@ -37,6 +37,9 @@ pub struct Context {
     pub video_encode: ash::khr::video_encode_queue::DeviceFn,
     pub video_encode_instance: ash::khr::video_encode_queue::InstanceFn,
     pub name: String,
+    /// PCI vendor ID (`VENDOR_AMD`, `VENDOR_NVIDIA`, ...): the encoder works around
+    /// per-vendor driver behaviour (`encode::Quirks`).
+    pub vendor_id: u32,
     /// `VK_KHR_video_encode_quantization_map` is enabled: the encoder can lower the quality of
     /// chosen regions (the edges of a foveated picture). Optional.
     pub quantization_map: bool,
@@ -44,6 +47,9 @@ pub struct Context {
     /// device after that (it could block forever): its objects are leaked instead.
     lost: std::cell::Cell<bool>,
 }
+
+pub const VENDOR_AMD: u32 = 0x1002;
+pub const VENDOR_NVIDIA: u32 = 0x10de;
 
 /// Longest a single convert or encode may take before the GPU is presumed hung.
 pub const GPU_TIMEOUT_NS: u64 = 1_000_000_000;
@@ -171,11 +177,11 @@ impl Context {
                     // SAFETY: the extension is supported, so its feature struct may be chained.
                     unsafe { instance.get_physical_device_features2(pdev, &mut features) };
                 }
-                chosen = Some((pdev, name, qp_features.video_encode_quantization_map == vk::TRUE));
+                chosen = Some((pdev, name, props.vendor_id, qp_features.video_encode_quantization_map == vk::TRUE));
                 break;
             }
         }
-        let (pdev, name, quantization_map) = chosen.ok_or_else(|| {
+        let (pdev, name, vendor_id, quantization_map) = chosen.ok_or_else(|| {
             if render_node == 0 {
                 format!("no Vulkan device has {DEVICE_EXTENSIONS:?}")
             } else {
@@ -303,6 +309,7 @@ impl Context {
             video_encode,
             video_encode_instance,
             name,
+            vendor_id,
             quantization_map,
         })
     }

@@ -96,9 +96,11 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
   a shared `ID3D11Fence` per frame after acquiring SteamVR's sync texture. `video_ipc` runs over
   loopback TCP 9760. The server opens the textures with D3D11 and copies each frame into
   NT-handle textures imported into Vulkan (`video/d3d.rs`). AMD's Windows driver needs the
-  session reset in the first frame's coding scope, ignores Vulkan's bitrate (so on Windows
+  session reset in the first frame's coding scope, ignores Vulkan's bitrate (so there
   `encode.rs` sets QP per frame through CBR's min/max QP, `SoftRateControl`; its constant-QP
-  mode is 3x slower) and always writes SAO slice syntax (so the SPS enables SAO). Windows
+  mode is 3x slower) and always writes SAO slice syntax (so the SPS enables SAO). NVIDIA needs a
+  16x16 minimum coding block and LOW_LATENCY tuning to be fast (44 → 5.7 ms per full frame).
+  These per-vendor choices live in `encode::Quirks`, keyed on the Vulkan vendor ID. Windows
   pipelines encodes (`encode::PIPELINED`: two source images, a finisher thread). Never time
   `--encode-selftest` while a stream is running: both share the video engine. Check any encoder change's output with FFmpeg
   (`ffmpeg -err_detect +bitstream -i out.h265 -f null -`): the Quest decoder only says
@@ -112,6 +114,12 @@ Quest app (openlink-quest + openlink-client)  ──UDP 9757──  server `open
 - UDP sockets are bound with `protocol::net::bind_udp`: on Windows it disables
   `SIO_UDP_CONNRESET`, without which a send to a not-yet-running peer fails the next receive.
   Quest uses AAudio (`quest/src/audio.rs`) and requests `RECORD_AUDIO` via JNI.
+- **USB cable** ("USB cable" setting): the headset tries Horizon OS's USB network link (NCM, no
+  developer mode; `quest/src/usb_net.rs`, IPv6 link-local, discovery to `ff02::1`), then ADB
+  (`adb reverse` TCP 9757 tunnelling the datagrams, `protocol/src/usb.rs`, `client::UsbTunnel`).
+  `server/src/usb.rs` relays both into the session from loopback, so the session sees a loopback
+  headset and ignores LAN ones in this mode. `mock-headset --usb-network IFINDEX` / `--usb`
+  test them without a headset.
 - **Headset client** (`openlink-client`) is platform-independent: the `TrackingSource` trait is the
   seam between the OpenXR implementation (`openlink-quest/src/tracking.rs`) and `mock-headset`,
   which exercises the whole PC side without a headset.

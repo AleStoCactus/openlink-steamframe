@@ -9,6 +9,8 @@ license.workspace = true
 serde.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
+log.workspace = true
+socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -5,9 +5,10 @@
 //! implementation offers it, with a VBV of about one and a half frames so a frame's size stays
 //! close to the average.
 //!
-//! On Windows the encoder runs at a constant QP chosen per frame by [`SoftRateControl`]
-//! instead: AMD's Windows driver accepts CBR and VBR but encodes at its default QP whatever
-//! the bitrate (measured: identical streams at 20 and 200 Mbit/s).
+//! On AMD's Windows driver the encoder runs at a constant QP chosen per frame by
+//! [`SoftRateControl`] instead: it accepts CBR and VBR but encodes at its default QP whatever
+//! the bitrate (measured: identical streams at 20 and 200 Mbit/s). That and the other
+//! per-driver differences are in [`Quirks`].
 //!
 //! The implementation writes the slice NAL units; VPS/SPS/PPS come from
 //! `vkGetEncodedVideoSessionParametersKHR` and are prepended to every IDR.
@@ -20,16 +21,67 @@ use ash::vk::native::*;
 
 const NO_REFERENCE_PICTURE: u8 = 0xFF;
 const BITSTREAM_SIZE: u64 = 16 << 20;
-/// Reset the session in the first frame's command buffer instead of a submission of its own.
-/// AMD's Windows driver needs this: after a reset submitted alone, every encode completes
-/// without encoding (its feedback query never becomes available). RADV is happy either way, and
-/// keeps the separate reset it was developed with.
-const RESET_WITH_FIRST_FRAME: bool = cfg!(windows);
-/// Rate control by choosing each frame's QP ourselves ([`SoftRateControl`]): AMD's Windows
-/// driver accepts CBR's bitrate but ignores it. The QP is passed as the CBR layer's minimum and
-/// maximum QP, which it does honour. (Its constant-QP mode would be the obvious way, but it
-/// encodes about three times slower there: 9.9 instead of 3.3 ms for 2176x1152.)
-const SOFTWARE_RATE_CONTROL: bool = cfg!(windows);
+/// How the encoder drives this GPU's driver. Each behaviour was measured on the driver it is
+/// for (AMD's Windows driver on an RX 6800, RADV, NVIDIA's Windows driver on an RTX 4060
+/// Laptop GPU); other vendors get the plain spec behaviour.
+#[derive(Clone, Copy, Debug)]
+struct Quirks {
+    /// Reset the session in the first frame's command buffer instead of a submission of its
+    /// own. AMD's Windows driver needs this: after a reset submitted alone, every encode
+    /// completes without encoding (its feedback query never becomes available). RADV and
+    /// NVIDIA are happy either way, and keep the separate reset.
+    reset_with_first_frame: bool,
+    /// Rate control by choosing each frame's QP ourselves ([`SoftRateControl`]): AMD's Windows
+    /// driver accepts CBR's bitrate but ignores it. The QP is passed as the CBR layer's minimum
+    /// and maximum QP, which it does honour. (Its constant-QP mode would be the obvious way,
+    /// but it encodes about three times slower there: 9.9 instead of 3.3 ms for 2176x1152.)
+    /// NVIDIA's own CBR holds the bitrate.
+    software_rate_control: bool,
+    /// Enable SAO in the SPS. AMD's Windows driver writes SAO syntax into every slice header
+    /// whatever the SPS says, so the SPS must say SAO is on or decoders misparse every slice
+    /// after the SAO flags (FFmpeg: "alignment_bit_equal_to_one=0"; the Quest shows nothing).
+    /// RADV and NVIDIA follow the SPS (NVIDIA: same PSNR and speed either way) and keep it off.
+    sao: bool,
+    /// `VkVideoEncodeQualityLevelInfoKHR` level; 0 is the default. AMD Windows (4 levels): 1 is
+    /// as fast as 0 and better, +0.35 dB PSNR at the same bitrate (2144x1148 test pattern,
+    /// 20 Mbit/s, 3.3 ms either way); 2 and 3 cost 25% more time for no gain over 1. NVIDIA
+    /// (5 levels; 4128x2208, 120 Mbit/s, LOW_LATENCY): 0 to 2 encode identically in 5.7 ms,
+    /// 3 and 4 take 12-14 ms for +0.04 dB.
+    quality_level: u32,
+    /// NVIDIA (4128x2208, quality level 0, CBR): ULTRA_LOW_LATENCY 11.1 ms, LOW_LATENCY 5.7 ms
+    /// and 0.2 dB better at a slightly lower bitrate. Each encode still completes before the
+    /// next is submitted (no lookahead, no reordering), so LOW_LATENCY adds no delay here.
+    tuning: vk::VideoEncodeTuningModeKHR,
+    /// log2 of the smallest coding block the SPS allows. NVIDIA searches every size the SPS
+    /// allows, and 8x8 blocks over a 9-megapixel frame dominated its encode time: 26 instead of
+    /// 5.7 ms for 4128x2208, for 0.02 dB PSNR. FFmpeg's `hevc_vulkan` uses 16 as well.
+    min_cb_log2: u8,
+    /// `VK_VIDEO_ENCODE_H265_RATE_CONTROL_REFERENCE_PATTERN_FLAT_BIT_KHR`: every P frame refers
+    /// to the previous one, but the spec allows the hint only together with REGULAR_GOP, which
+    /// on-demand IDRs break. RADV ignores the invalid combination and keeps it; other drivers
+    /// are not given it.
+    reference_pattern_flat: bool,
+}
+
+impl Quirks {
+    fn for_device(ctx: &Context) -> Self {
+        let nvidia = ctx.vendor_id == super::vk::VENDOR_NVIDIA;
+        let amd_windows = cfg!(windows) && ctx.vendor_id == super::vk::VENDOR_AMD;
+        Self {
+            reset_with_first_frame: amd_windows,
+            software_rate_control: amd_windows,
+            sao: amd_windows,
+            quality_level: if amd_windows { 1 } else { 0 },
+            tuning: if nvidia {
+                vk::VideoEncodeTuningModeKHR::LOW_LATENCY
+            } else {
+                vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY
+            },
+            min_cb_log2: if nvidia { 4 } else { 3 },
+            reference_pattern_flat: cfg!(target_os = "linux") && !nvidia,
+        }
+    }
+}
 
 /// Convert the next frame while the current one encodes ([`Encoder::submit`] and
 /// [`Pending::finish`] on another thread), with two source images. On AMD's Windows driver a
@@ -92,11 +144,6 @@ impl Pending {
         }
     }
 }
-
-/// Encode quality level. On AMD's Windows driver (4 levels), 1 is as fast as 0 and better:
-/// +0.35 dB PSNR at the same bitrate (2144x1148 test pattern, 20 Mbit/s, 3.3 ms either way);
-/// 2 and 3 cost 25% more time for no gain over 1. RADV keeps its default.
-const QUALITY_LEVEL: u32 = if cfg!(windows) { 1 } else { 0 };
 
 /// Layer QP limits: both at `qp`, or none.
 fn qp_limit_layer(qp: Option<i32>) -> vk::VideoEncodeH265RateControlLayerInfoKHR<'static> {
@@ -215,14 +262,14 @@ struct Profile {
 
 impl Profile {
     /// Boxed so the `p_next` chain stays valid when moved.
-    fn new() -> Box<Self> {
+    fn new(tuning: vk::VideoEncodeTuningModeKHR) -> Box<Self> {
         let mut p = Box::new(Self {
             h265: vk::VideoEncodeH265ProfileInfoKHR::default()
                 .std_profile_idc(StdVideoH265ProfileIdc_STD_VIDEO_H265_PROFILE_IDC_MAIN),
             usage: vk::VideoEncodeUsageInfoKHR::default()
                 .video_usage_hints(vk::VideoEncodeUsageFlagsKHR::STREAMING)
                 .video_content_hints(vk::VideoEncodeContentFlagsKHR::RENDERED)
-                .tuning_mode(vk::VideoEncodeTuningModeKHR::ULTRA_LOW_LATENCY),
+                .tuning_mode(tuning),
             info: vk::VideoProfileInfoKHR::default()
                 .video_codec_operation(vk::VideoCodecOperationFlagsKHR::ENCODE_H265)
                 .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
@@ -339,7 +386,7 @@ fn qp_map_format(
 
 /// Largest picture the H.265 encoder takes.
 pub fn max_extent(ctx: &Context) -> Result<vk::Extent2D> {
-    Ok(query_caps(ctx, &Profile::new())?.video.max_coded_extent)
+    Ok(query_caps(ctx, &Profile::new(Quirks::for_device(ctx).tuning))?.video.max_coded_extent)
 }
 
 /// One encode feedback query result: the flags the pool was created with, then the status.
@@ -382,20 +429,22 @@ pub struct Encoder {
     fence: vk::Fence,
     rc_mode: vk::VideoEncodeRateControlModeFlagsKHR,
     rc_layer: vk::VideoEncodeRateControlLayerInfoKHR<'static>,
-    /// Windows: the QP limits in effect, chained to `rc_layer` (see [`SoftRateControl`]).
+    /// The QP limits in effect (none unless [`SoftRateControl`] sets them), chained to
+    /// `rc_layer`.
     rc_layer_h265: vk::VideoEncodeH265RateControlLayerInfoKHR<'static>,
     rc_h265: vk::VideoEncodeH265RateControlInfoKHR<'static>,
     vbv_ms: u32,
     constant_qp: i32,
-    /// `VkVideoEncodeQualityLevelInfoKHR` level ([`QUALITY_LEVEL`]); 0 is the default.
+    /// `VkVideoEncodeQualityLevelInfoKHR` level ([`Quirks::quality_level`]); 0 is the default.
     quality_level: u32,
-    /// Windows: the QP of each frame, chosen here (see [`SOFTWARE_RATE_CONTROL`]).
+    /// The QP of each frame, chosen here (see [`Quirks::software_rate_control`]).
     soft_rc: Option<SoftRateControl>,
     pub layout: Layout,
     /// Frames since the last IDR.
     frame_in_gop: u32,
     idr_requested: bool,
     dpb_initialised: bool,
+    quirks: Quirks,
 }
 
 // SAFETY: the mapped pointer is only used by the owning thread.
@@ -403,7 +452,9 @@ unsafe impl Send for Encoder {}
 
 impl Encoder {
     pub fn new(ctx: &Context, cfg: &EncoderConfig) -> Result<Self> {
-        let profile = Profile::new();
+        let quirks = Quirks::for_device(ctx);
+        log::debug!("H.265 encoder: {quirks:?}");
+        let profile = Profile::new(quirks.tuning);
         let caps = query_caps(ctx, &profile)?;
         let granularity = caps.video.picture_access_granularity;
         let coded_width = align(align(cfg.width, 8), granularity.width.max(caps.encode.encode_input_picture_granularity.width));
@@ -553,19 +604,16 @@ impl Encoder {
         sps.flags.set_sps_temporal_id_nesting_flag(1);
         sps.flags.set_sps_sub_layer_ordering_info_present_flag(1);
         sps.flags.set_vui_parameters_present_flag(1);
-        // AMD's Windows driver writes SAO syntax into every slice header whatever the SPS says,
-        // so the SPS must say SAO is on or decoders misparse every slice after the SAO flags
-        // (FFmpeg: "alignment_bit_equal_to_one=0"; the Quest shows nothing). RADV follows the
-        // SPS and keeps SAO off.
-        if cfg!(windows) {
+        if quirks.sao {
             sps.flags.set_sample_adaptive_offset_enabled_flag(1);
         }
         sps.chroma_format_idc = StdVideoH265ChromaFormatIdc_STD_VIDEO_H265_CHROMA_FORMAT_IDC_420;
         sps.pic_width_in_luma_samples = coded_width;
         sps.pic_height_in_luma_samples = coded_height;
         sps.log2_max_pic_order_cnt_lsb_minus4 = LOG2_MAX_POC_LSB_MINUS4;
-        sps.log2_min_luma_coding_block_size_minus3 = 0;
-        sps.log2_diff_max_min_luma_coding_block_size = ctb_log2 - 3;
+        let min_cb_log2 = quirks.min_cb_log2.min(ctb_log2);
+        sps.log2_min_luma_coding_block_size_minus3 = min_cb_log2 - 3;
+        sps.log2_diff_max_min_luma_coding_block_size = ctb_log2 - min_cb_log2;
         sps.log2_min_luma_transform_block_size_minus2 = 0;
         sps.log2_diff_max_min_luma_transform_block_size = tb_max_log2 - 2;
         sps.max_transform_hierarchy_depth_inter = (ctb_log2 - 2).min(3);
@@ -583,8 +631,9 @@ impl Encoder {
         let mut pps: StdVideoH265PictureParameterSet = unsafe { std::mem::zeroed() };
         pps.flags.set_cu_qp_delta_enabled_flag(1);
         if let Some((_, texel, ..)) = &qp_plan {
-            // QP may change every texel of the delta map, which can be smaller than a CTB.
-            pps.diff_cu_qp_delta_depth = ctb_log2.saturating_sub(texel.width.ilog2() as u8);
+            // QP may change every texel of the delta map, which can be smaller than a CTB, but
+            // not below the smallest coding block (the PPS may not ask for more depth).
+            pps.diff_cu_qp_delta_depth = ctb_log2.saturating_sub(texel.width.ilog2() as u8).min(ctb_log2 - min_cb_log2);
         }
         pps.flags.set_pps_loop_filter_across_slices_enabled_flag(1);
         pps.num_ref_idx_l0_default_active_minus1 = 0;
@@ -607,7 +656,7 @@ impl Encoder {
         if qp_plan.is_some() {
             h265_params.p_next = (&raw const qp_params).cast();
         }
-        let quality_level = QUALITY_LEVEL.min(caps.encode.max_quality_levels.saturating_sub(1));
+        let quality_level = quirks.quality_level.min(caps.encode.max_quality_levels.saturating_sub(1));
         let mut quality_info = vk::VideoEncodeQualityLevelInfoKHR::default().quality_level(quality_level);
         let params_info = vk::VideoSessionParametersCreateInfoKHR::default()
             .video_session(session)
@@ -743,13 +792,10 @@ impl Encoder {
             .max_bitrate(bitrate)
             .frame_rate_numerator(fps_milli)
             .frame_rate_denominator(1000);
-        // A flat reference pattern (every P frame refers to the previous one) is a hint that the
-        // spec allows only together with REGULAR_GOP, which on-demand IDRs break. RADV ignores
-        // the invalid combination; AMD's Windows driver is not given it.
-        let rc_flags = if cfg!(windows) {
-            vk::VideoEncodeH265RateControlFlagsKHR::empty()
-        } else {
+        let rc_flags = if quirks.reference_pattern_flat {
             vk::VideoEncodeH265RateControlFlagsKHR::REFERENCE_PATTERN_FLAT
+        } else {
+            vk::VideoEncodeH265RateControlFlagsKHR::empty()
         };
         let rc_h265 = vk::VideoEncodeH265RateControlInfoKHR::default()
             .flags(rc_flags)
@@ -764,7 +810,7 @@ impl Encoder {
             cfg.height,
             cfg.fps,
             bitrate as f64 / 1e6,
-            if SOFTWARE_RATE_CONTROL {
+            if quirks.software_rate_control {
                 format!("{rc_mode:?} with the QP set per frame")
             } else {
                 format!("{rc_mode:?}")
@@ -799,14 +845,16 @@ impl Encoder {
             vbv_ms,
             constant_qp: 26.clamp(caps.h265.min_qp, caps.h265.max_qp),
             quality_level,
-            soft_rc: SOFTWARE_RATE_CONTROL
+            soft_rc: quirks
+                .software_rate_control
                 .then(|| SoftRateControl::new(bitrate, cfg.fps, vbv_ms, caps.h265.min_qp, caps.h265.max_qp)),
             layout: Layout { coded_width, coded_height },
             frame_in_gop: 0,
             idr_requested: true,
             dpb_initialised: false,
+            quirks,
         };
-        if !RESET_WITH_FIRST_FRAME {
+        if !quirks.reset_with_first_frame {
             enc.reset(ctx)?;
         }
         Ok(enc)
@@ -817,6 +865,10 @@ impl Encoder {
         self.idr_requested = true;
     }
 
+    /// The rate control state for `layers`. Each layer must have its
+    /// `VkVideoEncodeH265RateControlLayerInfoKHR` chained even when it sets no QP limits (the
+    /// spec makes it optional): without it NVIDIA's driver fails CBR and VBR with
+    /// `VK_ERROR_INITIALIZATION_FAILED` at `vkEndCommandBuffer`.
     fn rate_control_info<'a>(
         &'a self,
         layers: &'a [vk::VideoEncodeRateControlLayerInfoKHR<'a>],
@@ -835,7 +887,9 @@ impl Encoder {
     fn reset(&mut self, ctx: &Context) -> Result<()> {
         let d = &ctx.device;
         let vq = &ctx.video_queue;
-        let layers = [self.rc_layer];
+        let mut layer = self.rc_layer;
+        layer.p_next = (&raw const self.rc_layer_h265).cast();
+        let layers = [layer];
         let rc = self.rate_control_info(&layers);
         let begin = vk::VideoBeginCodingInfoKHR::default()
             .video_session(self.session)
@@ -982,10 +1036,9 @@ impl Encoder {
         let qp_limits = self.soft_rc.as_ref().filter(|_| self.rc_mode != vk::VideoEncodeRateControlModeFlagsKHR::DISABLED);
         let next_h265 = qp_limits.map_or(self.rc_layer_h265, |rc| qp_limit_layer(Some(rc.qp())));
         let (mut layer, mut layer_next) = (self.rc_layer, self.rc_layer);
-        if qp_limits.is_some() {
-            layer.p_next = (&raw const self.rc_layer_h265).cast();
-            layer_next.p_next = (&raw const next_h265).cast();
-        }
+        // Chained even without QP limits: see `rate_control_info`.
+        layer.p_next = (&raw const self.rc_layer_h265).cast();
+        layer_next.p_next = (&raw const next_h265).cast();
         let (layers, layers_next) = ([layer], [layer_next]);
         let rc = self.rate_control_info(&layers);
         let rc_next = self.rate_control_info(&layers_next);
@@ -993,9 +1046,9 @@ impl Encoder {
             .video_session(self.session)
             .video_session_parameters(self.params)
             .reference_slots(begin_slots);
-        // Reset in this command buffer (see `RESET_WITH_FIRST_FRAME`): the session has no rate
+        // Reset in this command buffer (see `Quirks::reset_with_first_frame`): the session has no rate
         // control state yet, so begin without one and set it with the reset.
-        let reset_here = RESET_WITH_FIRST_FRAME && !self.dpb_initialised;
+        let reset_here = self.quirks.reset_with_first_frame && !self.dpb_initialised;
         if !reset_here {
             begin.p_next = (&raw const rc).cast();
         }

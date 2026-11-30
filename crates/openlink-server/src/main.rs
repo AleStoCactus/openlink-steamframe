@@ -11,6 +11,7 @@ mod config;
 mod encoder;
 mod gui;
 mod session;
+mod usb;
 #[cfg(any(target_os = "linux", windows))]
 mod video;
 
@@ -70,6 +71,10 @@ fn main() {
             }
         }
     };
+
+    let _usb = usb::UsbService::start(status.clone(), settings.clone())
+        .map_err(|e| log::error!("cannot start the USB service: {e}"))
+        .ok();
 
     let _audio = session.as_ref().and_then(|s| s.link().ok()).and_then(|link| {
         audio::AudioService::start(link, settings.clone()).map_err(|e| log::error!("cannot start audio: {e}")).ok()

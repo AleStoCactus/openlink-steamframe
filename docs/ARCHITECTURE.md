@@ -164,7 +164,7 @@ messages and a writer thread whose bounded queue gives `try_send` the same never
 behaviour.
 
 **AMD's Windows Vulkan Video driver** (RX 6800, driver 32.0.21045) differs from RADV in ways
-the encoder works around, all `cfg(windows)`:
+the encoder works around, all gated on AMD under Windows (`encode::Quirks`):
 
 - A session reset submitted on its own leaves every later encode completing without output
   (the feedback query never becomes available), so the reset goes into the first frame's coding
@@ -185,6 +185,25 @@ the encoder works around, all `cfg(windows)`:
   (`encode::PIPELINED`): the next frame is converted into a second source image while the
   current one encodes, and a finisher thread sends each frame the moment its encode completes,
   so the overlap costs no latency (90 fps, nothing skipped). Linux encodes in sequence.
+
+**NVIDIA's Vulkan Video driver** (Windows 596.49, RTX 4060 Laptop GPU) first encoded a
+full-size 4128x2208 frame in 44 ms (22 fps live), while FFmpeg's `hevc_vulkan` on the same GPU
+and source did the same frame in under 9 ms. The differences, also in `encode::Quirks`:
+
+- Its encoder searches every coding block size the SPS allows, and 8x8 blocks over a
+  9-megapixel frame were most of the time. The SPS's smallest coding block is 16x16 there (as
+  FFmpeg's): 26 instead of 5.7 ms with the tuning below, for 0.02 dB PSNR.
+- LOW_LATENCY tuning at quality level 0: 5.7 ms. ULTRA_LOW_LATENCY took 11 ms at level 0 and
+  16 ms at level 1 (the level AMD uses), with 0.2 dB lower PSNR. Levels 0-2 are the same
+  encoder under LOW_LATENCY, 3 and 4 take 12-14 ms for 0.04 dB. Every encode completes
+  before the next is submitted, so the tuning adds no lookahead or delay.
+- Its CBR holds the bitrate, so it runs as plain CBR without `SoftRateControl`, SAO off and the
+  reset submitted on its own, as on RADV. It requires the H.265 rate control layer struct
+  chained to every layer, even with no QP limits (optional in the spec): without it CBR fails
+  with `VK_ERROR_INITIALIZATION_FAILED` at `vkEndCommandBuffer`. It is chained everywhere.
+
+The GPU itself was not the limit: during the slow encodes it ran at its full video clock
+(P3, 1755 MHz), on the discrete GPU, with the encoder busy most of each frame.
 
 When measuring the encoder (`--encode-selftest`), nothing else may be streaming: encodes from
 two processes share the video engine and each then takes about a frame's time.
@@ -298,10 +317,51 @@ models, input profile and bindings), eye tracking for foveated encoding, and Ste
 
 ## Wired connection
 
-Over USB the headset is simply another IP route. Its USB NCM network interface (or
-`adb forward`/`reverse` as a fallback, TCP only) appears as a network interface on the PC, so the
-session code is identical. Only discovery differs. ADB forwarding cannot carry UDP, so NCM is the
-preferred wired path.
+Two paths over the cable, tried in this order by the headset app before LAN discovery. Both end
+in a relay on the PC (`server/src/usb.rs`, only in "USB cable" mode) that forwards the headset's
+datagrams into the session from a loopback UDP socket of its own, so the session sees a headset
+at a loopback address and runs unchanged; in this mode it drops datagrams from anywhere else, so
+the stream cannot fall back to Wi-Fi.
+
+**USB network link (NCM), no developer mode.** Horizon OS lets an app request the cable as a
+network (`ConnectivityManager.requestNetwork` for `TRANSPORT_USB` without the INTERNET and
+TRUSTED capabilities, `quest/src/usb_net.rs`); the system asks the user once. The link is IPv6
+link-local only. A native app cannot subclass `NetworkCallback`, so the request uses the plain
+class and the network is found by polling `getAllNetworks()` for the USB transport; the process
+is then bound to it (`android_setprocnetwork`) and unbound again if no server answers.
+
+```
+client ──IPv6 link-local UDP 9757 (NCM)── PC relay ──UDP loopback── session
+```
+
+- Discovery is `Hello` to the all-nodes group `ff02::1` on the link's interface
+  (`client::discover_usb`); the relay answers from the PC's own link-local address, so the
+  client then talks to it directly.
+- The relay listens on IPv6 UDP 9757 (IPv6 only, so it can share the number with the session's
+  IPv4 socket) and accepts link-local senders only, one loopback socket per sender. Windows
+  delivers multicast only to sockets that joined the group on that interface, so the relay
+  joins `ff02::1` on every connected IPv6 interface every 2 s, which picks up the headset's
+  adapter when it appears. It does not tell a USB adapter from another link-local network, so
+  "wired only" rests on the headset app using IPv6 only on the cable.
+
+**ADB, developer mode.** ADB forwards TCP only (`adb reverse`), so the datagrams are tunnelled
+through TCP (`protocol::usb`):
+
+```
+client ──UDP loopback── headset relay ══TCP (adb reverse, port 9757)══ PC relay ──UDP loopback── session
+```
+
+- The PC renews `adb reverse tcp:9757 tcp:9757` on every connected device every 3 s while no
+  tunnel is up. adbd accepts a connection on the headset even when nothing listens on the PC
+  (and closes it straight after), so the tunnel only counts once the PC's 8-byte greeting
+  arrives. The headset relay reconnects on its own; the server has the client say Hello again
+  from the new address.
+- Framing is `[length: u16 LE][datagram]`. The UDP-to-TCP direction gathers whatever datagrams
+  are already queued (the rest of a video frame's burst) into one write. TCP's head-of-line
+  blocking costs nothing on a lossless cable; throughput is ADB's.
+
+`mock-headset --usb-network IFINDEX` stands in for the NCM path on any interface with an IPv6
+link-local address (multicast loops back), and `mock-headset --usb` for the ADB path minus adb.
 
 ## Steam Frame adapter
 
@@ -340,6 +400,17 @@ is unchanged:
   headset refresh rate. That interface is only available once `vrcompositor` is up, after
   driver `Init`, so it is fetched lazily. Next step: import the textures into the encoder via
   `RefResource` + `ReceiveSharedFd`.
+- **Compositor pacing in driver direct mode.** The driver sends a vsync event per headset frame
+  (`DriverDirectModeSendsVsyncEvents`), but that only tells the compositor when vsync was; it
+  does not make it wait. On an RX 6800 (Windows and Linux) the compositor presented once per
+  vsync anyway. On an RTX 4060 Laptop GPU (NVIDIA 596.49, Windows) it presented about 232
+  times a second, as fast as it rendered, so the server encoded about 190 fps and the Quest
+  dropped all but 90 of them. The OpenVR header gives `PostPresent` to the driver "to take more
+  time until vsync", so that is where the pacing belongs: once the driver sees more than one
+  present per vsync interval ten intervals in a row, `PostPresent` blocks until the next vsync
+  event (at most two periods). That latched within a second of startup, after which the
+  compositor ran at 90 presents/s, the server at 89–90 fps with 0–1 skipped and the Quest at
+  90 fps, 0 lost. A compositor that paces itself never trips the latch, so AMD is unchanged.
 - **Display changes at runtime.** Resolved: they do not take. SteamVR reads the HMD's render
   target size and projection once, when the compositor starts; `SetRecommendedRenderTargetSize`
   and `SetDisplayProjectionRaw` later are accepted but the compositor keeps its swap textures
@@ -412,7 +483,7 @@ is unchanged:
 4. **Windows (done, Vulkan Video).** The same pipeline over D3D11 shared textures, WASAPI
    audio. Next: testing on a real Quest and on NVIDIA/Intel, NVENC/AMF as alternatives, a
    virtual audio driver.
-5. **Quality.** FEC and adaptive bitrate, foveated encoding (done), USB NCM discovery,
+5. **Quality.** FEC and adaptive bitrate, foveated encoding (done), USB as a network link or through adb (done),
    Quest Pro face/eye tracking, hand tracking with skeletal input.
 6. **Steam Frame (playable).** Native arm64 client, V4L2 decode, the Frame's adapter as a direct
    link. Next: Frame controllers as themselves, SteamVR's layer over games, eye-tracked foveated
