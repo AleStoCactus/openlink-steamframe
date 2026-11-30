@@ -49,7 +49,7 @@ headset-side rows only differ where the PC side does.
 | Better GUI | 🟡 Status and settings work; layout needs rework | 🟡 Status and settings work; layout needs rework |
 | Quest GUI | 📋 Planned | 📋 Planned |
 | AMD GPU support | ✅ Done (RX 6800) | ✅ Done (RADV, RX 6000+) |
-| NVIDIA GPU support | ❔ Untested | ❔ Untested |
+| NVIDIA GPU support | 🟡 RTX 4060 Laptop GPU streams to a Quest 3 at 90 fps, 0 lost (encode 4.0–4.9 ms, was 40 ms); SteamVR's compositor, unpaced there (~230 presents/s), is now held to vsync by the driver, so it encodes 90 fps too | ❔ Untested |
 | Battery status in SteamVR | 🟡 Headset works; Quest controllers' charge is not available to apps | 🟡 Headset works; Quest controllers' charge is not available to apps |
 | Correct headset model in SteamVR and games | ✅ Done | ✅ Done |
 | Refresh rate picked live in SteamVR or the desktop app | ❔ Untested | ✅ Done |
@@ -79,7 +79,10 @@ What the rows mean:
 - **Quest GUI:** the app connects on its own (LAN discovery) but shows nothing in the headset
   before the stream starts: no status, pairing or settings screen.
 - **GPU support:** any GPU whose driver has Vulkan Video H.265 encode should work. AMD is
-  verified on both systems; NVIDIA and Intel are not tested yet.
+  verified on both systems. NVIDIA's Windows driver (596.49, RTX 4060 Laptop GPU) passes the
+  encoder self-test at 5.7 ms per full-size frame and streams to a Quest 3 at 90 fps, 0 lost;
+  there SteamVR's compositor does not wait for vsync on its own, so the driver holds it in
+  `PostPresent`. NVIDIA on Linux is not tested yet, nor is Intel.
 - **Headset model:** the headset and controllers are named as Meta's own driver (Link) names
   them, with the Quest status icons, so SteamVR and games see e.g. a Meta Quest 3 with Touch
   Plus controllers. The controllers are the ones actually in use (Touch, Touch Plus or Touch

@@ -274,6 +274,17 @@ preferred wired path.
   headset refresh rate. That interface is only available once `vrcompositor` is up, after
   driver `Init`, so it is fetched lazily. Next step: import the textures into the encoder via
   `RefResource` + `ReceiveSharedFd`.
+- **Compositor pacing in driver direct mode.** The driver sends a vsync event per headset frame
+  (`DriverDirectModeSendsVsyncEvents`), but that only tells the compositor when vsync was; it
+  does not make it wait. On an RX 6800 (Windows and Linux) the compositor presented once per
+  vsync anyway. On an RTX 4060 Laptop GPU (NVIDIA 596.49, Windows) it presented about 232
+  times a second, as fast as it rendered, so the server encoded about 190 fps and the Quest
+  dropped all but 90 of them. The OpenVR header gives `PostPresent` to the driver "to take more
+  time until vsync", so that is where the pacing belongs: once the driver sees more than one
+  present per vsync interval ten intervals in a row, `PostPresent` blocks until the next vsync
+  event (at most two periods). That latched within a second of startup, after which the
+  compositor ran at 90 presents/s, the server at 89–90 fps with 0–1 skipped and the Quest at
+  90 fps, 0 lost. A compositor that paces itself never trips the latch, so AMD is unchanged.
 - **Display changes at runtime.** Resolved: they do not take. SteamVR reads the HMD's render
   target size and projection once, when the compositor starts; `SetRecommendedRenderTargetSize`
   and `SetDisplayProjectionRaw` later are accepted but the compositor keeps its swap textures
